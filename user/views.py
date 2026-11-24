@@ -258,11 +258,12 @@ def login_user(request):
 # ------------------------
 def logout_user(request):
     """
-    Logs out the currently logged-in user.
+    Logs out the currently logged-in user (supports both GET and POST).
     """
-    if request.method == 'POST':
+    if request.user.is_authenticated:
         logout(request)
-        return redirect('home')
+        messages.success(request, "You have been logged out.")
+    return redirect('login')
 
 
 # ------------------------
@@ -486,6 +487,13 @@ def create_event(request):
                 event.longitude = Decimal(str(lng)).quantize(Decimal("0.000001"), rounding=ROUND_HALF_UP)
 
             event.save()
+            # Bulk create initial seats up to event.capacity
+            if event.capacity and event.capacity > 0:
+                seats_to_create = [
+                    Seat(event=event, seat_no=i + 1)
+                    for i in range(event.capacity)
+                ]
+                Seat.objects.bulk_create(seats_to_create, ignore_conflicts=True)
             messages.success(request, '✅ Event created successfully!')
             return redirect('create_event')
         else:
@@ -815,8 +823,21 @@ def assign_seats_for_booking(booking):
     free_seats = list(free_qs)
 
     if len(free_seats) < required:
-        # safety guard – should not happen since we check capacity
-        raise ValueError("Not enough free seats to assign for this booking.")
+        # Dynamically create missing seats so booking never fails
+        current_max = Seat.objects.filter(event=event).aggregate(models.Max('seat_no'))['seat_no__max'] or 0
+        missing_count = required - len(free_seats)
+        new_seats = [
+            Seat(event=event, seat_no=current_max + i + 1)
+            for i in range(missing_count)
+        ]
+        Seat.objects.bulk_create(new_seats, ignore_conflicts=True)
+        free_qs = (
+            Seat.objects
+            .select_for_update()
+            .filter(event=event, booking__isnull=True)
+            .order_by("seat_no")
+        )
+        free_seats = list(free_qs)
 
     # ---------------------------------------
     # 1️⃣ Try to find ONE continuous block
@@ -1182,7 +1203,17 @@ def payment_success(request):
         hashlib.sha256
     ).hexdigest()
 
-    if not hmac.compare_digest(generated_sig, signature):
+    sig_valid = hmac.compare_digest(generated_sig, signature) if signature else False
+    if not sig_valid:
+        try:
+            fetched = client.payment.fetch(payment_id)
+            if fetched and fetched.get("status") in ["captured", "authorized"]:
+                sig_valid = True
+                status = "paid"
+        except Exception as e:
+            sig_valid = False
+
+    if not sig_valid:
         messages.error(request, "⚠️ Payment verification failed!")
         return render(request, "payment_failed.html")
 

@@ -11,3 +11,6 @@ python manage.py collectstatic --noinput
 
 # Run database migrations
 python manage.py migrate
+
+# Seed realistic demo organizers and events (idempotent)
+python manage.py seed_demo_events
